@@ -1,9 +1,14 @@
 {
   "identifier": "default",
-  "description": "Main window — the Lobby web app (remote origin) renders custom window chrome (frameless shell), so it may minimize/close/drag the window, toggle launch-at-startup (autostart), and exchange the run-in-background + game-activity events. Custom app commands are not reachable from a remote origin, hence events.",
-  "windows": ["main"],
+  "description": "Main window — the Lobby web app (remote origin) renders custom window chrome (frameless shell), so it may minimize/close/drag the window, toggle launch-at-startup (autostart), and exchange the run-in-background + game-activity events. Custom app commands are not reachable from a remote origin, hence events. It may also check/request OS notification permission (notification plugin); the toasts themselves go through the desktop-notify event so a click can reopen the window.",
+  "windows": [
+    "main"
+  ],
   "remote": {
-    "urls": ["https://joinlobby.gg", "https://lobby-web.vercel.app"]
+    "urls": [
+      "https://joinlobby.gg",
+      "https://lobby-web.vercel.app"
+    ]
   },
   "permissions": [
     "core:window:allow-minimize",
@@ -14,6 +19,7 @@
     "autostart:allow-is-enabled",
     "core:event:allow-listen",
     "core:event:allow-unlisten",
-    "core:event:allow-emit"
+    "core:event:allow-emit",
+    "notification:default"
   ]
 }
