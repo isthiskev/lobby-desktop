@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 mod replay;
+mod retry;
 
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
@@ -398,7 +399,7 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let quit = MenuItem::with_id(app, "quit", "Quit Lobby", true, None::<&str>)?;
     // Replay auto-upload runs with no UI of its own, so the tray is where it
     // reports: a disabled status line, and a manual send for a match played
-    // before the app was open (or a retry after a failure).
+    // before the app was open.
     let replay_status = MenuItem::with_id(
         app,
         "replay_status",
