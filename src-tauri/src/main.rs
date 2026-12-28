@@ -269,6 +269,9 @@ fn main() {
                 });
             }
 
+            // The answer to frame.rs's probe: the page is there, not an error page.
+            app.listen("page-loaded", |_| frame::page_loaded());
+
             // The web app sends this on every page load, signed in or not, from
             // the same component that draws the title bar. So it doubles as the
             // sign that the window has its controls (see frame.rs).
@@ -500,6 +503,10 @@ fn show_main_at(app: &tauri::AppHandle, href: Option<&str>) {
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
+        if UPDATE_WAITING.load(Ordering::Relaxed) {
+            let app = app.clone();
+            std::thread::spawn(move || check_and_offer_update(&app));
+        }
         if let Some(href) = href {
             #[cfg(debug_assertions)]
             eprintln!("[notify] open {href}");
@@ -630,11 +637,13 @@ fn spawn_update_check(app: &tauri::AppHandle) {
     });
 }
 
+/// An update found while the window was hidden: offered when it next opens.
+static UPDATE_WAITING: AtomicBool = AtomicBool::new(false);
+
 /// One scan â†’ ask â†’ install cycle. Quietly does nothing when offline, up to
-/// date, inside a "Later" snooze, or hidden in the tray â€” an update dialog
-/// popping over an empty desktop (boot-to-tray launches) would read as
-/// malware, so the offer waits until the window is up and the hourly re-scan
-/// catches it.
+/// date, or inside a "Later" snooze. Hidden in the tray it raises a notification
+/// instead: an update dialog popping over an empty desktop (boot-to-tray
+/// launches) would read as malware.
 fn check_and_offer_update(app: &tauri::AppHandle) {
     let Ok(updater) = app.updater() else { return };
     let update = match tauri::async_runtime::block_on(updater.check()) {
@@ -642,14 +651,24 @@ fn check_and_offer_update(app: &tauri::AppHandle) {
         _ => return, // up to date, offline, or a bad manifest â€” try again later
     };
     let version = update.version.clone();
-    if recently_dismissed(app, &version) {
+    if !window_visible(app) {
+        // The app can sit in the tray for weeks, so say something. Once a day
+        // per version; the click opens the window, and the offer follows
+        // (show_main_at).
+        if !recently_dismissed(app, &version) {
+            UPDATE_WAITING.store(true, Ordering::Relaxed);
+            set_dismissed_update(app, &version);
+            show_toast(
+                app,
+                &format!("Lobby {version} is available"),
+                "Click to open Lobby and install the update.",
+                None,
+            );
+        }
         return;
     }
-    let visible = app
-        .get_webview_window("main")
-        .and_then(|w| w.is_visible().ok())
-        .unwrap_or(true);
-    if !visible {
+    // Found while hidden, the snooze is the notification's own, not a "Later".
+    if !UPDATE_WAITING.swap(false, Ordering::Relaxed) && recently_dismissed(app, &version) {
         return;
     }
 
@@ -696,6 +715,12 @@ fn check_and_offer_update(app: &tauri::AppHandle) {
                 });
         }
     }
+}
+
+fn window_visible(app: &tauri::AppHandle) -> bool {
+    app.get_webview_window("main")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(true)
 }
 
 /// True while `version` sits inside the snooze window its "Later" started.
