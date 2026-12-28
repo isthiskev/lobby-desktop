@@ -23,6 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
 
+mod frame;
 mod replay;
 mod retry;
 
@@ -269,7 +270,12 @@ fn main() {
                 });
             }
 
-            app.listen("set-auth-token", |event| {
+            // The web app sends this on every page load, signed in or not, from
+            // the same component that draws the title bar. So it doubles as the
+            // sign that the window has its controls (see frame.rs).
+            let bar_handle = app.handle().clone();
+            app.listen("set-auth-token", move |event| {
+                frame::web_bar_ready(&bar_handle);
                 // Payload is JSON-encoded (a quoted string); "" â‡’ signed out.
                 let token = serde_json::from_str::<String>(event.payload())
                     .ok()
@@ -309,6 +315,7 @@ fn main() {
             let start_hidden =
                 run_in_background && std::env::args().any(|a| a == "--minimized");
 
+            let nav_handle = app.handle().clone();
             WebviewWindowBuilder::new(app, "main", WebviewUrl::External(Url::parse(WEB_URL)?))
                 // The title bar carries the VERSION. This window is frameless
                 // and draws its own bar, so the title is the only place the
@@ -350,6 +357,7 @@ fn main() {
                         let _ = open::that(browser.as_str());
                         return false;
                     }
+                    frame::navigating(&nav_handle, url);
                     // Any real navigation IS a fresh load â€” including the user
                     // pressing the title bar's reload â€” so the staleness clock
                     // restarts here rather than only when show_main resets it.
