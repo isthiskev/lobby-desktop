@@ -12,7 +12,7 @@
 //     would have fired upload after upload of a half-written file, each one
 //     overwriting that lobby's results with mid-match standings. Here a file
 //     must stop growing for QUIET before it is sent, and each (path, size) is
-//     sent at most once.
+//     sent until the server has answered for it, then never again.
 //
 //   • Its API host was user-editable and persisted. The copy on this machine
 //     still held "https://api.lobby.gg" — a domain that does not resolve — so
@@ -30,6 +30,9 @@ use std::time::{Duration, Instant};
 
 use tauri::menu::MenuItem;
 use tauri::{AppHandle, Emitter, Wry};
+use tauri_plugin_store::StoreExt;
+
+use crate::retry::{delay_after, outcome_for_status, Outcome, GIVE_UP_AFTER, TELL_PLAYER_AT};
 
 /// How long a replay must stop changing before we treat the match as over.
 const QUIET: Duration = Duration::from_secs(20);
@@ -39,6 +42,10 @@ const POLL: Duration = Duration::from_secs(5);
 const MIN_BYTES: u64 = 64 * 1024;
 /// A 100 MB replay over a thin upstream needs room; the API caps at 300 MB.
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Store key: paths of replays that still have to go up, so closing the app
+/// after a match does not lose one that failed.
+const PENDING_KEY: &str = "replayPending";
 
 /// The tray line that reports what the uploader last did. Registered by
 /// `build_tray` so this module can write to it without owning the menu.
@@ -85,64 +92,165 @@ fn replays_in(dir: &Path) -> Vec<(PathBuf, u64)> {
         .collect()
 }
 
+/// What we know about one file in the Demos folder.
+struct Seen {
+    len: u64,
+    /// When `len` last changed.
+    since: Instant,
+    /// The server has answered for this exact size, or it predates the launch.
+    settled: bool,
+    failures: u32,
+    next_try: Instant,
+}
+
+impl Seen {
+    fn new(len: u64, settled: bool) -> Self {
+        let now = Instant::now();
+        Seen { len, since: now, settled, failures: 0, next_try: now }
+    }
+}
+
+fn age(path: &Path) -> Duration {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|m| m.elapsed().ok())
+        .unwrap_or_default()
+}
+
+fn load_pending(app: &AppHandle) -> Vec<PathBuf> {
+    app.store(crate::STORE_FILE)
+        .ok()
+        .and_then(|s| s.get(PENDING_KEY))
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default()
+}
+
+fn save_pending(app: &AppHandle, seen: &HashMap<PathBuf, Seen>) {
+    let pending: Vec<&PathBuf> = seen
+        .iter()
+        .filter(|(_, s)| !s.settled && s.failures > 0)
+        .map(|(p, _)| p)
+        .collect();
+    if let Ok(store) = app.store(crate::STORE_FILE) {
+        store.set(PENDING_KEY, serde_json::json!(pending));
+        let _ = store.save();
+    }
+}
+
 /// Start watching in the background. Never fails loudly — a machine without
 /// Fortnite installed simply has nothing to watch.
 pub fn start(app: AppHandle) {
-    let Some(dir) = demos_dir() else {
-        eprintln!("[replay] no Fortnite Demos folder — auto-upload idle");
-        return;
-    };
-
     std::thread::spawn(move || {
         // Everything already on disk at launch is recorded as-is and NOT
         // uploaded: opening the app must not re-submit the back catalogue.
         // Only a file that appears or changes from here on counts as "a match
-        // you just played". The tray's "Upload latest replay" covers the case
-        // where the app was closed while you played.
-        let mut sizes: HashMap<PathBuf, (u64, Instant)> = HashMap::new();
-        let mut sent: HashMap<PathBuf, u64> = HashMap::new();
-        for (path, len) in replays_in(&dir) {
-            sizes.insert(path.clone(), (len, Instant::now()));
-            sent.insert(path, len);
+        // you just played", plus any that failed to go up last time. The
+        // tray's "Upload latest replay" covers the case where the app was
+        // closed while you played.
+        let mut seen: HashMap<PathBuf, Seen> = HashMap::new();
+        let pending = load_pending(&app);
+        if let Some(dir) = demos_dir() {
+            for (path, len) in replays_in(&dir) {
+                let unsent = pending.contains(&path) && age(&path) < GIVE_UP_AFTER;
+                let mut entry = Seen::new(len, !unsent);
+                // Still counted as failed, so it stays on the pending list.
+                entry.failures = u32::from(unsent);
+                seen.insert(path, entry);
+            }
+            eprintln!("[replay] watching {} ({} file(s))", dir.display(), seen.len());
         }
-        eprintln!(
-            "[replay] watching {} ({} existing file(s) skipped)",
-            dir.display(),
-            sent.len()
-        );
 
         loop {
             std::thread::sleep(POLL);
-            for (path, len) in replays_in(&dir) {
-                match sizes.get(&path) {
+            // Looked up every time: Fortnite makes this folder on the first
+            // recording, which can be long after the app was started.
+            let Some(dir) = demos_dir() else { continue };
+            let files = replays_in(&dir);
+
+            for (path, len) in &files {
+                match seen.get_mut(path) {
                     // Grew (or shrank — a fresh recording reusing the name):
                     // restart its quiet clock.
-                    Some((prev, _)) if *prev != len => {
-                        sizes.insert(path.clone(), (len, Instant::now()));
-                    }
-                    // Steady. Send it once it has been steady long enough and
-                    // this exact size has not already gone up.
-                    Some((_, since)) => {
-                        if since.elapsed() >= QUIET
-                            && len >= MIN_BYTES
-                            && sent.get(&path) != Some(&len)
-                        {
-                            sent.insert(path.clone(), len);
-                            upload(&app, &path);
-                        }
-                    }
+                    Some(s) if s.len != *len => *s = Seen::new(*len, false),
+                    Some(_) => {}
                     // First sighting after startup — a new match.
                     None => {
-                        sizes.insert(path.clone(), (len, Instant::now()));
+                        seen.insert(path.clone(), Seen::new(*len, false));
                     }
                 }
+            }
+
+            let mut due: Vec<&PathBuf> = files
+                .iter()
+                .filter(|(path, len)| {
+                    seen.get(path).is_some_and(|s| {
+                        !s.settled
+                            && *len >= MIN_BYTES
+                            && s.since.elapsed() >= QUIET
+                            && Instant::now() >= s.next_try
+                    })
+                })
+                .map(|(path, _)| path)
+                .collect();
+            // Oldest first, so games go up in the order they were played.
+            due.sort_by_key(|p| std::cmp::Reverse(age(p)));
+
+            for path in due {
+                let failures = seen.get(path).map_or(0, |s| s.failures);
+                let outcome = upload(&app, path, failures);
+                if let Some(s) = seen.get_mut(path) {
+                    after_attempt(&app, path, s, outcome);
+                }
+                save_pending(&app, &seen);
             }
         }
     });
 }
 
+/// Record how an attempt went, and tell the player when it matters: once when
+/// a replay is stuck, and once when that same replay is settled.
+fn after_attempt(app: &AppHandle, path: &Path, s: &mut Seen, outcome: Outcome) {
+    let was_told = s.failures >= TELL_PLAYER_AT;
+    match outcome {
+        Outcome::Done => {
+            s.settled = true;
+            if was_told {
+                crate::show_toast(app, "Replay sent", "Your match recording has reached Lobby.", None);
+            }
+        }
+        Outcome::Refused => {
+            s.settled = true;
+            if was_told {
+                crate::show_toast(
+                    app,
+                    "Replay not accepted",
+                    "Lobby could not use your match recording. If it was a tournament match, tell the organizer.",
+                    None,
+                );
+            }
+        }
+        Outcome::Failed if age(path) >= GIVE_UP_AFTER => {
+            s.settled = true;
+            set_status(app, "Replay upload: gave up after a day");
+        }
+        Outcome::Failed => {
+            s.failures += 1;
+            s.next_try = Instant::now() + delay_after(s.failures);
+            if s.failures == TELL_PLAYER_AT {
+                crate::show_toast(
+                    app,
+                    "Replay not sent yet",
+                    "Your match recording has not reached Lobby. We keep trying while the app is open.",
+                    None,
+                );
+            }
+        }
+    }
+}
+
 /// Send the newest replay on disk, whatever its age. Manual escape hatch for
-/// "I played before opening the app" — and the way to retry a failed upload.
+/// "I played before opening the app".
 pub fn upload_latest(app: AppHandle) {
     std::thread::spawn(move || {
         let Some(dir) = demos_dir() else {
@@ -160,13 +268,16 @@ pub fn upload_latest(app: AppHandle) {
             .map(|(path, _)| path);
 
         match newest {
-            Some(path) => upload(&app, &path),
+            Some(path) => {
+                upload(&app, &path, 0);
+            }
             None => set_status(&app, "Replay upload: nothing to send"),
         }
     });
 }
 
-fn upload(app: &AppHandle, path: &Path) {
+/// One attempt. `failures` is how often this file has already failed.
+fn upload(app: &AppHandle, path: &Path, failures: u32) -> Outcome {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -179,7 +290,7 @@ fn upload(app: &AppHandle, path: &Path) {
         Ok(b) => b,
         Err(e) => {
             set_status(app, &format!("Replay upload failed: {e}"));
-            return;
+            return Outcome::Failed;
         }
     };
 
@@ -214,31 +325,43 @@ fn upload(app: &AppHandle, path: &Path) {
     };
 
     match res {
-        Ok(r) => match as_json(r).ok_or("unreadable response") {
-            Ok(j) if j.get("matched").and_then(|m| m.as_bool()) == Some(true) => {
-                let inserted = j.get("inserted").and_then(|v| v.as_u64()).unwrap_or(0);
-                let unmatched = j.get("unmatched").and_then(|v| v.as_u64()).unwrap_or(0);
-                let game = j.get("gameNumber").and_then(|v| v.as_u64()).unwrap_or(1);
-                set_status(
-                    app,
-                    &format!("Game {game} scored — {inserted} player(s), {unmatched} unmatched"),
-                );
+        Ok(r) => {
+            match as_json(r) {
+                Some(j) if j.get("matched").and_then(|m| m.as_bool()) == Some(true) => {
+                    let inserted = j.get("inserted").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let unmatched = j.get("unmatched").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let game = j.get("gameNumber").and_then(|v| v.as_u64()).unwrap_or(1);
+                    set_status(
+                        app,
+                        &format!("Game {game} scored — {inserted} player(s), {unmatched} unmatched"),
+                    );
+                }
+                Some(j) => {
+                    let reason = j
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("not part of a tournament");
+                    set_status(app, &format!("Replay ignored — {reason}"));
+                }
+                None => {
+                    set_status(app, "Replay upload: bad response, will try again");
+                    return Outcome::Failed;
+                }
             }
-            Ok(j) => {
-                let reason = j
-                    .get("reason")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("not part of a tournament");
-                set_status(app, &format!("Replay ignored — {reason}"));
-            }
-            Err(e) => set_status(app, &format!("Replay upload: bad response ({e})")),
-        },
+            Outcome::Done
+        }
         Err(ureq::Error::Status(code, r)) => {
             let detail = as_json(r)
                 .and_then(|j| j.get("error").and_then(|v| v.as_str()).map(str::to_owned))
                 .unwrap_or_else(|| format!("HTTP {code}"));
-            set_status(app, &format!("Replay upload failed: {detail}"));
+            let outcome = outcome_for_status(code, failures);
+            let next = if outcome == Outcome::Failed { ", will try again" } else { "" };
+            set_status(app, &format!("Replay upload failed: {detail}{next}"));
+            outcome
         }
-        Err(e) => set_status(app, &format!("Replay upload failed: {e}")),
+        Err(e) => {
+            set_status(app, &format!("Replay upload failed: {e}, will try again"));
+            Outcome::Failed
+        }
     }
 }
